@@ -407,7 +407,7 @@
   </div>
 
   <script>
-    const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzQrpNjPOaNrNmNROocJ75v94mmFMTjlr0sHcFYTM7WSbvPXCIXS99iUyZ-oiMmI1Pm/exec";
+    const DATABASE = "https://study-timer-b32c2-default-rtdb.asia-southeast1.firebasedatabase.app";
 
     const CONFIG = {
       p1: {
@@ -428,9 +428,14 @@
       }
     };
 
-    let serverNow = Date.now();
-    let timeOffset = 0;
-    let stats = null;
+    const DAY_MS = 86400000;
+    const IST_OFFSET_MS = 5.5 * 3600000;
+    const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const TIMESTAMP = { ".sv": "timestamp" }; // Firebase fills in its own time for this
+
+    let timeOffset = 0;          // database clock minus this device's clock
+    const entries = new Map();   // every start and stop: key -> { t, p, a }
+    let sessions = null;         // { p1: [[start, end], ...], p2: ... }, end is null while running
 
     function formatHMS(ms) {
       const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -522,19 +527,55 @@
       }).join("");
     }
 
+    // Pairs up starts and stops. A second start or a stray stop is ignored.
+    function refreshSessions() {
+      sessions = { p1: [], p2: [] };
+      const started = {};
+      [...entries.values()].sort((x, y) => x.t - y.t).forEach(({ t, p, a }) => {
+        if (!sessions[p]) return;
+        if (a === "START" && started[p] === undefined) {
+          started[p] = t;
+        } else if (a === "STOP" && started[p] !== undefined) {
+          sessions[p].push([started[p], t]);
+          delete started[p];
+        }
+      });
+      Object.keys(started).forEach(p => sessions[p].push([started[p], null]));
+    }
+
+    function getStats(p, now) {
+      const today = now - ((now + IST_OFFSET_MS) % DAY_MS);
+      const studied = (from, to = now) => sessions[p].reduce((sum, [start, end]) =>
+        sum + Math.max(0, Math.min(end ?? now, to, now) - Math.max(start, from)), 0);
+      const list = sessions[p];
+      return {
+        running: list.length > 0 && list[list.length - 1][1] === null,
+        rolling24hMs: studied(now - DAY_MS),
+        todayMs: studied(today),
+        last7dMs: studied(today - 6 * DAY_MS),
+        last30dMs: studied(today - 29 * DAY_MS),
+        daily7: [6, 5, 4, 3, 2, 1, 0].map(ago => {
+          const start = today - ago * DAY_MS;
+          const date = new Date(start + IST_OFFSET_MS);
+          return {
+            day: ago === 0 ? "Today" : DAYS[date.getUTCDay()],
+            date: date.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }),
+            ms: studied(start, start + DAY_MS)
+          };
+        })
+      };
+    }
+
     function render() {
-      if (!stats) return;
+      if (!sessions) return;
       const now = Date.now() + timeOffset;
-      const elapsedSinceSync = Math.max(0, now - serverNow);
 
       ["p1", "p2"].forEach(p => {
-        const s = stats[p];
-        const liveAdd = s.running ? elapsedSinceSync : 0;
-
-        const r24 = (s.rolling24hMs || 0) + liveAdd;
-        const today = (s.todayMs || 0) + liveAdd;
-        const t7 = (s.last7dMs || 0) + liveAdd;
-        const t30 = (s.last30dMs || 0) + liveAdd;
+        const s = getStats(p, now);
+        const r24 = s.rolling24hMs;
+        const today = s.todayMs;
+        const t7 = s.last7dMs;
+        const t30 = s.last30dMs;
 
         document.getElementById(`card-${p}`).className = s.running ? "card active" : "card";
         document.getElementById(`status-${p}`).innerHTML =
@@ -554,10 +595,7 @@
 
         // 7-day bar graph (12h max scale)
         const MAX_DAILY_MS = 12 * 3600000; // 12 hours in milliseconds
-        const days = (s.daily7 || []).map((d, idx) => ({
-          ...d,
-          ms: d.ms + (idx === 6 ? liveAdd : 0)
-        }));
+        const days = s.daily7;
 
         document.getElementById(`peak-${p}`).textContent = `Goal: 12.0h`;
 
@@ -579,36 +617,108 @@
       });
     }
 
-    async function fetchStatus() {
-      try {
-        const res = await fetch(SCRIPT_URL);
-        const data = await res.json();
-        serverNow = data.serverNow;
-        timeOffset = data.serverNow - Date.now();
-        stats = data.stats;
-        render();
-        const t = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-        document.getElementById("sync-text").textContent = `Synced ${t}`;
-      } catch (err) {
-        document.getElementById("sync-text").textContent = "Sync failed";
-        console.error(err);
-      }
+    // ---------- Live connection ----------
+
+    let line = null;       // the open connection
+    let ready = false;     // true once this connection has caught up
+    let heardAt = 0;
+
+    async function request(method, path, body) {
+      const res = await fetch(DATABASE + path, body === undefined ? { cache: "no-store" } : { method, body: JSON.stringify(body) });
+      if (!res.ok) throw new Error("Firebase said " + res.status);
+      return res.json();
     }
 
+    async function syncClock() {
+      const before = Date.now();
+      const reply = await request("PUT", "/clock.json", TIMESTAMP);
+      const after = Date.now();
+      const server = typeof reply === "number" ? reply : await request("GET", "/clock.json");
+      timeOffset = server - (before + after) / 2;
+    }
+
+    // Fetches the last 32 days the first time, and later only what is new
+    async function download() {
+      const newest = Math.max(0, ...[...entries.values()].map(e => e.t));
+      const since = Math.floor(sessions && newest ? newest - 60000 : Date.now() + timeOffset - 32 * DAY_MS);
+      const log = await request("GET", "/log.json?orderBy=%22t%22&startAt=" + since);
+      Object.entries(log || {}).forEach(([key, entry]) => entries.set(key, entry));
+      refreshSessions();
+    }
+
+    function showSync(text) {
+      document.getElementById("sync-text").textContent = text;
+    }
+
+    // Keeps one connection open to the newest entry. Firebase sends it the moment anyone taps start or stop.
+    function connect() {
+      if (line) line.close();
+      const mine = line = new EventSource(DATABASE + "/last.json");
+      ready = false;
+
+      async function hear(event) {
+        if (line !== mine) return;
+        heardAt = Date.now();
+        try {
+          if (!ready) {
+            await syncClock();
+          } else {
+            const { k, t, p, a } = JSON.parse(event.data).data || {};
+            if (k && t) {
+              entries.set(k, { t, p, a });
+              refreshSessions();
+              render();
+            }
+          }
+          await download();
+          if (line !== mine) return;
+          ready = true;
+          render();
+          showSync("Live");
+        } catch (err) {
+          console.error(err);
+          retry(mine);
+        }
+      }
+      mine.addEventListener("put", hear);
+      mine.addEventListener("patch", hear);
+      mine.addEventListener("keep-alive", () => { heardAt = Date.now(); });
+      mine.addEventListener("cancel", () => retry(mine));
+      mine.onerror = () => retry(mine);
+    }
+
+    function retry(old) {
+      if (line !== old) return;
+      old.close();
+      line = null;
+      showSync("Reconnecting...");
+      setTimeout(() => { if (!line) connect(); }, 2000);
+    }
+
+    // Phones and laptops drop the connection while they sleep
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && Date.now() - heardAt > 35000) connect();
+    });
+    window.addEventListener("online", connect);
+
     async function toggleTimer(person) {
-      if (!stats) return;
+      if (!sessions) return;
       const btn = document.getElementById(`btn-${person}`);
       btn.disabled = true;
-      const action = stats[person].running ? "STOP" : "START";
+      const now = Date.now() + timeOffset;
+      const action = getStats(person, now).running ? "STOP" : "START";
+      const key = Math.round(now) + "-" + Math.random().toString(36).slice(2, 10);
+      const entry = { t: TIMESTAMP, p: person, a: action };
+      const change = { ["log/" + key]: entry, last: { k: key, ...entry } };
       try {
-        const res = await fetch(SCRIPT_URL, {
-          method: "POST",
-          body: JSON.stringify({ person, action })
-        });
-        const data = await res.json();
-        serverNow = data.serverNow;
-        timeOffset = data.serverNow - Date.now();
-        stats = data.stats;
+        try {
+          await request("PATCH", "/.json", change);
+        } catch (err) {
+          // The tap may have been saved even though the reply got lost
+          if (!await request("GET", "/log/" + key + ".json")) await request("PATCH", "/.json", change);
+        }
+        if (!entries.has(key)) entries.set(key, { t: now, p: person, a: action });
+        refreshSessions();
         render();
       } catch (err) {
         alert("Sync error, please try again.");
@@ -617,9 +727,8 @@
     }
 
     buildSkeleton();
-    fetchStatus();
+    connect();
     setInterval(render, 1000);
-    setInterval(fetchStatus, 15000);
   </script>
 </body>
 </html>
