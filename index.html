@@ -367,6 +367,15 @@
       color: #4ade80;
     }
 
+      .bar-col.full .bar-fill {
+      background: linear-gradient(180deg, #fbbf24, #d97706);
+    }
+
+    .bar-col.full .bar-val {
+      color: #fbbf24;
+      font-weight: 800;
+    }
+
     .bar-day {
       font-size: 0.68rem;
       font-weight: 600;
@@ -543,20 +552,24 @@
         btn.textContent = s.running ? "Stop Timer" : "Start Timer";
         btn.className = `action-btn ${s.running ? "btn-stop" : "btn-start"}`;
 
-        // 7-day bar graph
+        // 7-day bar graph (12h max scale)
+        const MAX_DAILY_MS = 12 * 3600000; // 12 hours in milliseconds
         const days = (s.daily7 || []).map((d, idx) => ({
           ...d,
           ms: d.ms + (idx === 6 ? liveAdd : 0)
         }));
-        const maxMs = Math.max(...days.map(d => d.ms), 3600000); // min scale 1h
-        document.getElementById(`peak-${p}`).textContent = `Peak: ${formatHours(Math.max(...days.map(d => d.ms), 0))}`;
+
+        document.getElementById(`peak-${p}`).textContent = `Goal: 12.0h`;
 
         document.getElementById(`bars-${p}`).innerHTML = days.map((d, idx) => {
-          const pct = Math.min(100, (d.ms / maxMs) * 100);
+          const isFull = d.ms >= MAX_DAILY_MS;
+          const pct = Math.min(100, (d.ms / MAX_DAILY_MS) * 100);
           const hrsText = (d.ms / 3600000).toFixed(1);
+          const labelText = isFull ? "FULL" : `${hrsText}h`;
+
           return `
-            <div class="bar-col ${idx === 6 ? "today" : ""}" title="${d.date}: ${hrsText} hrs">
-              <div class="bar-val">${hrsText}h</div>
+            <div class="bar-col ${idx === 6 ? "today" : ""} ${isFull ? "full" : ""}" title="${d.date}: ${hrsText} hrs">
+              <div class="bar-val">${labelText}</div>
               <div class="bar-track">
                 <div class="bar-fill" style="height: ${Math.max(pct, d.ms > 0 ? 4 : 0)}%"></div>
               </div>
