@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>24h Rolling Study Timer</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; display: flex; flex-direction: column; align-items: center; padding: 30px 16px; margin: 0; }
+    h1 { font-size: 1.4rem; margin-bottom: 6px; }
+    p.sub { color: #94a3b8; font-size: 0.9rem; margin-bottom: 24px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 20px; width: 100%; max-width: 640px; }
+    .card { background: #1e293b; border: 2px solid #334155; border-radius: 16px; padding: 24px; text-align: center; transition: 0.2s; }
+    .card.active { border-color: #22c55e; box-shadow: 0 0 20px rgba(34, 197, 94, 0.15); }
+    .name { font-size: 1.25rem; font-weight: 700; margin-bottom: 8px; }
+    .status { font-size: 0.85rem; font-weight: 600; color: #94a3b8; margin-bottom: 16px; }
+    .active .status { color: #4ade80; }
+    .time { font-size: 2.5rem; font-variant-numeric: tabular-nums; font-weight: 800; margin-bottom: 20px; }
+    button { width: 100%; padding: 12px; font-size: 1rem; font-weight: 700; border: none; border-radius: 10px; cursor: pointer; }
+    .btn-start { background: #22c55e; color: #052e16; }
+    .btn-stop { background: #ef4444; color: #fff; }
+    button:disabled { opacity: 0.5; cursor: wait; }
+  </style>
+</head>
+<body>
+  <h1>Shared Study Tracker (Rolling 24h)</h1>
+  <p class="sub">Anyone can start or stop either timer • Synced with Google Sheets</p>
+
+  <div class="grid">
+    <div class="card" id="card-p1">
+      <div class="name">Sumit</div>
+      <div class="status" id="status-p1">Loading...</div>
+      <div class="time" id="time-p1">00:00:00</div>
+      <button id="btn-p1" class="btn-start" onclick="toggleTimer('p1')">Start</button>
+    </div>
+
+    <div class="card" id="card-p2">
+      <div class="name">Dinesh</div>
+      <div class="status" id="status-p2">Loading...</div>
+      <div class="time" id="time-p2">00:00:00</div>
+      <button id="btn-p2" class="btn-start" onclick="toggleTimer('p2')">Start</button>
+    </div>
+  </div>
+
+  <script>
+    const SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzQrpNjPOaNrNmNROocJ75v94mmFMTjlr0sHcFYTM7WSbvPXCIXS99iUyZ-oiMmI1Pm/exec";
+    let state = { p1: { running: false, pastMs: 0 }, p2: { running: false, pastMs: 0 } };
+    let timeOffset = 0;
+
+    function formatMs(ms) {
+      const totalSec = Math.max(0, Math.floor(ms / 1000));
+      const h = String(Math.floor(totalSec / 3600)).padStart(2, "0");
+      const m = String(Math.floor((totalSec % 3600) / 60)).padStart(2, "0");
+      const s = String(totalSec % 60).padStart(2, "0");
+      return `${h}:${m}:${s}`;
+    }
+
+    function render() {
+      const now = Date.now() + timeOffset;
+      ["p1", "p2"].forEach(p => {
+        const item = state[p];
+        let total = item.pastMs || 0;
+        if (item.running && item.activeStart) {
+          total += Math.max(0, now - item.activeStart);
+        }
+        document.getElementById(`time-${p}`).textContent = formatMs(total);
+        document.getElementById(`card-${p}`).className = item.running ? "card active" : "card";
+        document.getElementById(`status-${p}`).textContent = item.running ? "● Studying Now" : "Paused";
+        const btn = document.getElementById(`btn-${p}`);
+        btn.textContent = item.running ? "Stop Timer" : "Start Timer";
+        btn.className = item.running ? "btn-stop" : "btn-start";
+      });
+    }
+
+    async function fetchStatus() {
+      try {
+        const res = await fetch(SCRIPT_URL);
+        const data = await res.json();
+        timeOffset = data.serverNow - Date.now();
+        state = data.stats;
+        render();
+      } catch (err) { console.error(err); }
+    }
+
+    async function toggleTimer(person) {
+      const btn = document.getElementById(`btn-${person}`);
+      btn.disabled = true;
+      const action = state[person].running ? "STOP" : "START";
+      try {
+        const res = await fetch(SCRIPT_URL, {
+          method: "POST",
+          body: JSON.stringify({ person, action })
+        });
+        const data = await res.json();
+        timeOffset = data.serverNow - Date.now();
+        state = data.stats;
+        render();
+      } catch (err) { alert("Sync error, please try again."); }
+      btn.disabled = false;
+    }
+
+    fetchStatus();
+    setInterval(render, 1000);      // Smooth live ticking every second
+    setInterval(fetchStatus, 15000); // Sync across devices every 15 seconds
+  </script>
+</body>
+</html>
